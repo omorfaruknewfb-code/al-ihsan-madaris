@@ -1,0 +1,66 @@
+# ============================================================
+# .gitignore — এই ফাইলটা প্রজেক্টে একেবারেই ছিল না (এই সেশনে পাওয়া গেছে ও
+# তৈরি করা হলো)। Supplement v1.1 §৮.২-এ স্পষ্ট সতর্কতা ছিল: "Firebase API Key
+# .gitignore-এ থাকলেও zip/deploy-এ include হয়ে যাচ্ছে" — কিন্তু আসলে
+# .gitignore ফাইলই ছিল না, তাই .env.local, service account key, node_modules
+# সব কিছু commit হয়ে যাওয়ার ঝুঁকি ছিল। এটা deployment-এর আগে সবচেয়ে জরুরি fix।
+# ============================================================
+
+# Dependencies
+node_modules/
+functions/node_modules/
+.pnp
+.pnp.js
+
+# Next.js build output
+.next/
+out/
+build/
+functions/lib/
+
+# Environment variables — কখনো commit হবে না (Blueprint v1.1 §8.2 HARD WARNING)
+.env
+.env.local
+.env.*.local
+.env.production
+.env.staging
+
+# Firebase — Service Account keys কখনো commit হবে না
+serviceAccountKey*.json
+*-firebase-adminsdk-*.json
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+pubsub-debug.log
+database-debug.log
+
+# TypeScript
+*.tsbuildinfo
+next-env.d.ts
+
+# Testing
+coverage/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm/
+
+# Sentry
+.sentryclirc
+
+# Vercel
+.vercel
+
+# Misc — লোকাল টেস্ট/ডিবাগ artifact
+emulator-data/
+*.local.json

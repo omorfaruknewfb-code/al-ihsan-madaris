@@ -1,0 +1,844 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helper functions ───────────────────────────────────────────────────
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function getUserRecord() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function hasRole(role) {
+      return isAuthenticated() && (
+        request.auth.token.role == role ||
+        (getUserRecord().exists && getUserRecord().data.role == role)
+      );
+    }
+
+    function isSuperAdmin() {
+      return hasRole('super_admin');
+    }
+
+    function isPlatformAdmin() {
+      return hasRole('platform_admin');
+    }
+
+    function isMadrasaAdmin(madrasahId) {
+      return hasRole('madrasa_admin') && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    function isPrincipal(madrasahId) {
+      return hasRole('principal') && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    function isTeacher(madrasahId) {
+      return hasRole('teacher') && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    function isAccountant(madrasahId) {
+      return hasRole('accountant') && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    function isAuditor(madrasahId) {
+      return hasRole('auditor') && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    function isHostelManager(madrasahId) {
+      return hasRole('hostel_manager') && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    function isLibraryManager(madrasahId) {
+      return hasRole('library_manager') && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    function isMadrasaUser(madrasahId) {
+      return isAuthenticated() && (
+        request.auth.token.madrasahId == madrasahId ||
+        (getUserRecord().exists && getUserRecord().data.madrasahId == madrasahId)
+      );
+    }
+
+    // BUG FIX (Blueprint v1.1 §4.5):
+    // resource.data  = existing document (use in read/update/delete)
+    // request.resource.data = incoming document (use in create/update write)
+    // All read rules now correctly use resource.data (not request.resource.data)
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isMadrasaAdminOrPrincipal(madrasahId) {
+      return isMadrasaAdmin(madrasahId) || isPrincipal(madrasahId);
+    }
+
+    // ── SECURITY FIX (Audit CR-01): Cross-Tenant Document Hijack Prevention ──
+    // পূর্বের বাগ: update rule-গুলো শুধু request.resource.data.madrasahId (নতুন
+    // লেখা ডেটার tenant) চেক করতো, resource.data.madrasahId (ডকুমেন্টের আসল
+    // tenant) নয়। ফলে ভিন্ন মাদ্রাসার admin অন্য মাদ্রাসার ডকুমেন্টের madrasahId
+    // নিজের করে দিয়ে সেটি "দখল" করতে পারতেন।
+    function effectiveMadrasahId() {
+      return resource == null ? request.resource.data.madrasahId : resource.data.madrasahId;
+    }
+
+    // madrasahId পরিবর্তন করা (tenant পাল্টানো) সম্পূর্ণ নিষিদ্ধ — শুধু update-এ প্রযোজ্য।
+    function tenantImmutable() {
+      return resource == null || request.resource.data.madrasahId == resource.data.madrasahId;
+    }
+
+    // ── Subscription Expiry Lock — Server-side (Blueprint v1.0 M22, §৮.৮) ──
+    // "মেয়াদ শেষের পর ১৫ দিন Data Entry Lock — দেখা যাবে, নতুন Entry বন্ধ
+    // (Server-side)"। আগে এটি শুধু client-side useSubscriptionStatus hook-এ
+    // (UX-এর জন্য) ছিল — Security Rules bypass করে সরাসরি Firestore SDK কল
+    // করে নতুন entry তৈরি করা আটকানো যেত না। এখন madrasas/{madrasahId} doc
+    // পড়ে subscriptionExpiry (Firestore Timestamp — দেখুন
+    // super-admin/madrasas/page.tsx: `Timestamp.fromDate(expiry)`) + ১৫ দিন
+    // Grace Period পার হয়ে গেছে কিনা যাচাই করে — expired হলে নতুন entry
+    // (create) ব্লক করে। বিদ্যমান data read/update/delete প্রভাবিত হয় না।
+    // Trial period (trialEndDate) আলাদাভাবে হ্যান্ডল হয় (Trial Expiry Modal —
+    // §৪), তাই এই lock শুধু Paid Subscription-এর জন্য প্রযোজ্য।
+    // Super Admin ও Platform Admin সবসময় exempt।
+    function getMadrasaDoc(madrasahId) {
+      return get(/databases/$(database)/documents/madrasas/$(madrasahId));
+    }
+
+    function isMadrasaWriteLocked(madrasahId) {
+      let m = getMadrasaDoc(madrasahId).data;
+      return m.subscriptionExpiry != null
+          && m.status != 'suspended' // suspended আলাদাভাবে হ্যান্ডল হয় (madrasas rule-এই)
+          && request.time > (m.subscriptionExpiry + duration.value(15, 'd'));
+    }
+
+    function isMadrasaWriteAllowed(madrasahId) {
+      return isSuperAdmin() || isPlatformAdmin() || !isMadrasaWriteLocked(madrasahId);
+    }
+
+    // ─── Platform Level Collections (no madrasahId) ──────────────────────────
+
+    // T01 — platforms (Super Admin contact info, maintenance mode — v1.2 §4.3)
+    match /platforms/{platformId} {
+      allow read: if isSuperAdmin() || isPlatformAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // T02 — packages
+    match /packages/{packageId} {
+      allow read: if isAuthenticated(); // all authenticated users can read package info
+      allow write: if isSuperAdmin();
+    }
+
+    // T03 — madrasas (subscription, trial status — v1.2 §3.3)
+    match /madrasas/{madrasahId} {
+      // FIX: read uses resource.data (existing doc)
+      allow read: if isSuperAdmin() || isPlatformAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == madrasahId);
+
+      // SECURITY FIX (Audit H-01): আগে যেকোনো authenticated user নির্বিচারে নতুন
+      // madrasas doc তৈরি করতে পারতেন এবং status/subscriptionType ইচ্ছামতো সেট
+      // করে Trial সম্পূর্ণ bypass করতে পারতেন। এখন Self-Signup-এর জন্য শুধু
+      // নির্দিষ্ট default field-সহ create অনুমোদিত।
+      allow create: if isSuperAdmin() || isPlatformAdmin()
+                  || (isAuthenticated()
+                      && request.resource.data.status == 'pending_approval'
+                      && request.resource.data.subscriptionType == 'trial'
+                      && request.resource.data.trialStatus == 'active'
+                      && request.resource.data.createdBy == request.auth.uid);
+
+      // SECURITY FIX (Audit CR-02): madrasa_admin আগে নিজের madrasas doc-এর
+      // subscriptionType/status/trialEndDate/websiteCMS ইত্যাদি বিলিং field
+      // সরাসরি বদলে বিনামূল্যে Premium/CMS Activate করতে পারতেন। এখন এই Billing
+      // field-গুলো শুধু Super Admin/Platform Admin (বা Admin SDK Cloud Function)
+      // পরিবর্তন করতে পারবে — madrasa_admin শুধু non-billing field (নাম, ঠিকানা,
+      // লোগো ইত্যাদি) edit করতে পারবেন।
+      function billingFieldsUnchanged() {
+        return request.resource.data.status == resource.data.status
+            && request.resource.data.subscriptionType == resource.data.subscriptionType
+            && request.resource.data.trialStatus == resource.data.trialStatus
+            && request.resource.data.trialEndDate == resource.data.trialEndDate
+            && request.resource.data.packageId == resource.data.packageId
+            && request.resource.data.subscriptionExpiry == resource.data.subscriptionExpiry
+            && request.resource.data.websiteCMS == resource.data.websiteCMS
+            && request.resource.data.contactedSuperAdmin == resource.data.contactedSuperAdmin;
+      }
+      allow update: if (isSuperAdmin() || isPlatformAdmin()
+                  || (isMadrasaAdmin(madrasahId) && billingFieldsUnchanged()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T04 — platform_audit_logs (HARD CONSTRAINT: no one can delete — v1.0 R11)
+    match /platform_audit_logs/{logId} {
+      // SECURITY FIX (Audit M-01): T04 হলো Platform-level collection (madrasahId নেই)
+      // — এটি শুধু Super Admin/Platform Admin দেখবেন (Blueprint v1.0 M24)। আগের rule-এ
+      // madrasa-level Auditor role-ও এটি পড়তে পারতেন, যা scope-leak ছিল।
+      allow read: if isSuperAdmin() || isPlatformAdmin();
+      allow create: if isSuperAdmin() || isPlatformAdmin();
+      allow update, delete: if false; // ABSOLUTE HARD CONSTRAINT
+    }
+
+    // cost_snapshots — Firebase Cost Monitor (M02) — শুধু Scheduled Cloud Function (Admin SDK) লিখবে,
+    // Client থেকে কখনো লেখা যাবে না, শুধু Super Admin/Platform Admin পড়তে পারবেন
+    match /cost_snapshots/{snapshotId} {
+      allow read: if isSuperAdmin() || isPlatformAdmin();
+      allow create, update, delete: if false; // শুধু Admin SDK (Cloud Function) — Security Rules bypass করে
+    }
+
+    // signup_rate_limits — Self-Signup IP rate limiting (Audit H-03) — শুধু
+    // Cloud Function (Admin SDK) লিখবে/পড়বে, Client থেকে কখনো access নয়।
+    match /signup_rate_limits/{ipId} {
+      allow read, write: if false;
+    }
+
+    // otp_verifications / otp_send_rate_limits — Mobile OTP (sendSignupOtp /
+    // verifySignupOtp Cloud Functions, Batch-42 Security Fix) — শুধু Admin SDK
+    // read/write করে। Client থেকে সরাসরি access দিলে কেউ নিজের OTP নিজেই
+    // "verified: true" করে দিতে পারতো — তাই সম্পূর্ণ নিষিদ্ধ।
+    match /otp_verifications/{phone} {
+      allow read, write: if false;
+    }
+    match /otp_send_rate_limits/{phone} {
+      allow read, write: if false;
+    }
+
+    // T44 — support_tickets
+    match /support_tickets/{ticketId} {
+      // FIX: read uses resource.data
+      allow read: if isSuperAdmin() || isPlatformAdmin()
+                  || (isAuthenticated() && request.auth.uid == resource.data.userId);
+      allow create: if isAuthenticated();
+      // SECURITY FIX: আগে request.resource.data.userId (attacker যা লিখতে চায়) চেক
+      // হচ্ছিল — ফলে যেকেউ নিজের uid বসিয়ে অন্যের ticket claim/ownership নিতে পারত।
+      // এখন resource.data.userId (বিদ্যমান ticket-এর প্রকৃত owner) চেক করা হচ্ছে,
+      // এবং update-এও owner field পরিবর্তন করা যাবে না (immutable ownership)।
+      allow update: if isSuperAdmin() || isPlatformAdmin()
+                    || (isAuthenticated()
+                        && request.auth.uid == resource.data.userId
+                        && request.resource.data.userId == resource.data.userId);
+      allow delete: if isSuperAdmin();
+    }
+
+    // ─── Madrasa Level Collections (madrasahId mandatory) ───────────────────
+
+    // T05 — users
+    match /users/{userId} {
+      // FIX: read uses resource.data
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isOwner(userId);
+      allow create: if isSuperAdmin() || isPlatformAdmin()
+                    || isMadrasaAdmin(request.resource.data.madrasahId);
+      // HARD CONSTRAINT (v1.0 R12): কেউ নিজের role/permission/madrasahId নিজে বদলাতে পারবে না।
+      // M1 ফিক্স (Supplement v1.2 §৬.২[H]): আগে !isOwner(userId) দিয়ে নিজের role/permission block
+      // করতে গিয়ে নিজের নাম/ফোন/ছবি (profile field) edit করাও সম্পূর্ণ ব্লক হয়ে যেত।
+      // এখন দুইটা আলাদা path:
+      //   ১) উচ্চতর Role অন্যের (নিজের নয়) role/permission/status বদলাতে পারবে — আগের মতোই
+      //   ২) User নিজে নিজের profile (name/phoneNumber/profileImage ইত্যাদি) edit করতে পারবে,
+      //      কিন্তু role/permissions/madrasahId অপরিবর্তিত থাকতে হবে (server-side enforce)
+      allow update: if (((isSuperAdmin() || isMadrasaAdmin(effectiveMadrasahId()))
+          && !isOwner(userId)
+          && request.resource.data.role != 'super_admin'
+          && request.resource.data.role != 'platform_admin')
+        || (isOwner(userId)
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.madrasahId == resource.data.madrasahId
+          && request.resource.data.permissions == resource.data.permissions
+          && request.resource.data.status == resource.data.status))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T06 — settings
+    match /settings/{settingsId} {
+      // FIX: read uses resource.data
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // HARD CONSTRAINT R02 — Hard Delete শুধু Super Admin
+    }
+
+    // T07 — academic_years
+    match /academic_years/{yearId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T08 — classes
+    match /classes/{classId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T09 — sections
+    match /sections/{sectionId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T10 — subjects
+    match /subjects/{subjectId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T11 — shifts
+    match /shifts/{shiftId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T12 — students
+    match /students/{studentId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  // parent/student: own child only — checked at application layer
+                  || isOwner(resource.data.userId);
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // Hard delete — logged to T38+T04
+    }
+
+    // student_id_counters — STU-{YEAR}-{serial} transaction-safe counter (race-condition ফিক্স)
+    match /student_id_counters/{counterId} {
+      allow read: if isMadrasaUser(resource.data.madrasahId) || isSuperAdmin();
+      allow create, update: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow delete: if false;
+    }
+
+    // T13 — student_academic_history
+    match /student_academic_history/{historyId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T14 — student_attendance (Academic — separate from T41 Hostel)
+    match /student_attendance/{attendanceId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isTeacher(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T15 — student_fees
+    match /student_fees/{feeId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isOwner(resource.data.studentUserId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isAccountant(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                    || (isAccountant(effectiveMadrasahId()) && request.resource.data.status != 'deleted'))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T16 — waivers_and_discounts
+    match /waivers_and_discounts/{waiverId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                   || isAccountant(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T17 — student_results (Published results)
+    match /student_results/{resultId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isOwner(resource.data.studentUserId);
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T18 — student_documents
+    match /student_documents/{docId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isOwner(resource.data.studentUserId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T19 — teachers
+    match /teachers/{teacherId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T20 — teacher_attendance
+    match /teacher_attendance/{attendanceId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T21 — teacher_salary
+    match /teacher_salary/{salaryId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                   || isAccountant(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T22 — teacher_leave
+    match /teacher_leave/{leaveId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isTeacher(request.resource.data.madrasahId)
+                    || isMadrasaAdminOrPrincipal(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T23 — staff
+    match /staff/{staffId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T24 — staff_tasks
+    match /staff_tasks/{taskId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T25 — exams
+    match /exams/{examId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T26 — exam_marks (Draft — archived after publish, v1.0 M08)
+    match /exam_marks/{markId} {
+      // FIX: read uses resource.data
+      allow read: if isSuperAdmin()
+                  || isMadrasaAdminOrPrincipal(resource.data.madrasahId)
+                  || isTeacher(resource.data.madrasahId);
+      // T26 Archive Policy (v1.0 M08): Published-এর পর status archived — draft entry নিষিদ্ধ
+      allow create: if (isTeacher(request.resource.data.madrasahId)
+                    || isMadrasaAdminOrPrincipal(request.resource.data.madrasahId))
+                   && request.resource.data.marksStatus != 'archived'
+                   && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                    || isTeacher(effectiveMadrasahId()))
+                   && tenantImmutable()
+                   && resource.data.marksStatus != 'archived';
+      allow delete: if isSuperAdmin();
+    }
+
+    // T27 — accounts_income (NOT for Donations — T30)
+    match /accounts_income/{incomeId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isAccountant(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      // Void/reversal only by Admin/Principal (v1.0 R08)
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T28 — accounts_expense (General bazaar uses expenseCategory field — T06 categories)
+    match /accounts_expense/{expenseId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isAccountant(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T29 — cash_closings (No lock after closing — v1.0 M11; edit requires reason+approver)
+    match /cash_closings/{closingId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if isAccountant(request.resource.data.madrasahId)
+                    || isMadrasaAdminOrPrincipal(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T30 — donors (Donation income — NOT in T27)
+    match /donors/{donorId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                   || isAccountant(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T31 — orphan_sponsors
+    match /orphan_sponsors/{sponsorId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T32 — loans (Approval Tier — now enforced both client & server-side, v1.0 M16)
+    // Loan Approval Tier check (Blueprint v1.0 M16 / v1.0 §8.5)
+    // ≤৫,০০০ → Accountant | ৫,০০১–৫০,০০০ → Principal (নিচেরটাও পারবেন) | ৫০,০০১+ → শুধু Madrasa Admin
+    function canApproveLoanTier(madrasahId, tier) {
+      return isMadrasaAdmin(madrasahId)
+          || (isPrincipal(madrasahId) && tier != 'admin')
+          || (isAccountant(madrasahId) && tier == 'accountant');
+    }
+
+    match /loans/{loanId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if isMadrasaUser(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      // Approval Tier server-side enforce: loanStatus 'approved'-এ পরিবর্তনের সময় approvalThreshold অনুযায়ী role চেক
+      allow update: if ((request.resource.data.loanStatus == 'approved' && resource.data.loanStatus != 'approved')
+          ? canApproveLoanTier(request.resource.data.madrasahId, resource.data.approvalThreshold)
+          : (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+             || isAccountant(effectiveMadrasahId())))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T33 — boarding_categories (Hostel বাজার Category, T06 generalBazaarCategories থেকে আলাদা)
+    // বাগ ফিক্স — আগে এই একই path-এ দুইটি match block ছিল। Firestore duplicate
+    // match block-গুলোকে UNION (OR) করে, তাই আগের ব্লকের ব্যাপক 'allow write'
+    // (যা delete-ও কভার করে) Admin/Principal-কে hard-delete করতে দিচ্ছিল —
+    // যা R02 HARD CONSTRAINT (Hard Delete শুধু Super Admin) সরাসরি লঙ্ঘন করছিল।
+    // এখন শুধু সঠিক, সম্পূর্ণ ব্লকটি রাখা হলো।
+    match /boarding_categories/{categoryId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isHostelManager(request.resource.data.madrasahId));
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                    || isHostelManager(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // HARD CONSTRAINT R02 — Hard Delete শুধু Super Admin
+    }
+
+    // T34 — hostel_rooms
+    match /hostel_rooms/{roomId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isHostelManager(request.resource.data.madrasahId));
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                    || isHostelManager(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // HARD CONSTRAINT R02 — Hard Delete শুধু Super Admin
+    }
+
+    // T35 — library_books
+    match /library_books/{bookId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isLibraryManager(request.resource.data.madrasahId));
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                    || isLibraryManager(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // HARD CONSTRAINT R02 — Hard Delete শুধু Super Admin
+    }
+
+    // T36 — library_issues
+    match /library_issues/{issueId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isLibraryManager(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                    || isLibraryManager(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // HARD CONSTRAINT R02 — Hard Delete শুধু Super Admin
+    }
+
+    // T37 — notices
+    match /notices/{noticeId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // HARD CONSTRAINT R02 — Hard Delete শুধু Super Admin
+    }
+
+    // T38 — audit_logs / madrasa_audit_logs (HARD CONSTRAINT: no delete ever — v1.0 R11)
+    match /audit_logs/{logId} {
+      // FIX: read uses resource.data
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if isMadrasaUser(request.resource.data.madrasahId) || isSuperAdmin();
+      allow update, delete: if false; // ABSOLUTE HARD CONSTRAINT — v1.0 R11
+    }
+    // legacy collection name alias
+    match /madrasa_audit_logs/{logId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if isMadrasaUser(request.resource.data.madrasahId) || isSuperAdmin();
+      allow update, delete: if false;
+    }
+
+    // T39 — fee_structures (MUST load from here — hardcode forbidden v1.0 M11)
+    match /fee_structures/{structureId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                   || isAccountant(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T40 — hostel_bazaar_expenses (T33 categories — SEPARATE from T28 general)
+    match /hostel_bazaar_expenses/{bazaarId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isAccountant(request.resource.data.madrasahId)
+                    || isHostelManager(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T41 — hostel_attendance (SEPARATE from T14 academic — v1.0 M17)
+    match /hostel_attendance/{attendanceId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if (isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    || isHostelManager(request.resource.data.madrasahId))
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                    || isHostelManager(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // T42 — payment_transactions (Online payment gateway)
+    match /payment_transactions/{txnId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow create: if isMadrasaUser(request.resource.data.madrasahId);
+      allow update: if isSuperAdmin() || isPlatformAdmin(); // gateway webhooks only
+      allow delete: if false; // payment records must not be deleted
+    }
+
+    // T43 — notification_preferences
+    match /notification_preferences/{prefId} {
+      // FIX: read uses resource.data
+      allow read: if isSuperAdmin()
+                  || isOwner(resource.data.userId)
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId);
+      allow write: if (isOwner(request.resource.data.userId)
+                   || isMadrasaAdmin(effectiveMadrasahId()))
+                   && tenantImmutable();
+    }
+
+    // T45 — general_documents (M20 — সব ধরনের ডকুমেন্ট)
+    // SECURITY FIX: NID/সনদ/EIIN-এর মতো sensitive PII থাকে — আগের rule-এ যেকোনো
+    // madrasa user (parent/student/donor সহ) পুরো collection read করতে পারতো।
+    // এখন শুধু Admin/Principal (ও Super Admin) read করতে পারবেন।
+    match /general_documents/{docId} {
+      allow read: if isSuperAdmin()
+                  || isMadrasaAdminOrPrincipal(resource.data.madrasahId);
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId);
+      allow update: if isMadrasaAdminOrPrincipal(effectiveMadrasahId())
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin(); // HARD CONSTRAINT R02 — Hard Delete শুধু Super Admin
+    }
+
+    // T46 — cms_pages (M23 — websiteCMS lives on T03 madrasas, NOT on this document)
+    // BUG FIX (Blueprint v1.2 Critical #3): original rule checked
+    // resource.data.websiteCMS, but that field is never set on cms_pages docs —
+    // it's a property of the madrasa (T03). We use get() to read the parent
+    // madrasas doc and verify the websiteCMS add-on is actually enabled.
+    // SECURITY/STABILITY FIX (Audit H-07): madrasas doc ভুলবশত না থাকলে (deleted/
+    // typo madrasahId) আগে get() rule-evaluation error দিত, যা Public Website
+    // পেজ render unpredictably ব্যর্থ করতে পারতো। এখন exists() দিয়ে আগে যাচাই করা হয়।
+    function madrasaHasWebsiteCMS(madrasahId) {
+      let path = /databases/$(database)/documents/madrasas/$(madrasahId);
+      return exists(path) && get(path).data.websiteCMS == true;
+    }
+
+    match /cms_pages/{pageId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated()
+                      && request.auth.token.madrasahId == resource.data.madrasahId
+                      && madrasaHasWebsiteCMS(resource.data.madrasahId));
+      allow write: if (isSuperAdmin()
+                   || (isMadrasaAdmin(effectiveMadrasahId())
+                       && madrasaHasWebsiteCMS(request.resource.data.madrasahId)))
+                   && tenantImmutable();
+    }
+
+    // T47 — teacher_gate_log (HARD CONSTRAINT: Edit/Delete absolutely forbidden — v1.0 §5)
+    // বাগ ফিক্স — আগে duplicate-entry (পরপর দুইবার একই type) block শুধু client-side
+    // ছিল (সর্বশেষ fetched log-এর উপর নির্ভর করে) — race condition (দুই ট্যাব/ডিভাইস)
+    // বা modified client দিয়ে duplicate তৈরি সম্ভব ছিল। এখন teacher_gate_status
+    // tracking doc-এর PRE-write অবস্থা get() দিয়ে পড়ে server-side enforce করা
+    // হচ্ছে — নতুন type আগের lastType-এর সমান হলে create ব্যর্থ হবে।
+    match /teacher_gate_log/{logId} {
+      // FIX: read uses resource.data
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if (isTeacher(request.resource.data.madrasahId)
+                    || isMadrasaAdminOrPrincipal(request.resource.data.madrasahId))
+                    && (!exists(/databases/$(database)/documents/teacher_gate_status/$(request.resource.data.teacherId))
+                        || get(/databases/$(database)/documents/teacher_gate_status/$(request.resource.data.teacherId)).data.lastType != request.resource.data.type);
+      allow update, delete: if false; // ABSOLUTE HARD CONSTRAINT — even Super Admin cannot
+    }
+
+    // T47-status — teacher_gate_status (গেট লগের সর্বশেষ type track করে — duplicate guard-এর জন্য)
+    match /teacher_gate_status/{teacherId} {
+      allow read: if isSuperAdmin()
+                  || (isAuthenticated() && request.auth.token.madrasahId == resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create, update: if (isTeacher(request.resource.data.madrasahId)
+                    || isMadrasaAdminOrPrincipal(request.resource.data.madrasahId))
+                    && request.resource.data.teacherId == teacherId
+                    && (!exists(/databases/$(database)/documents/teacher_gate_status/$(teacherId))
+                        || request.resource.data.lastType != resource.data.lastType);
+      allow delete: if false; // Status doc কখনো delete হবে না — gate log-এর মতোই immutable trail
+    }
+
+    // T48 — failed_sync_log (Result sync failure tracking — v1.0 §8.9)
+    match /failed_sync_log/{logId} {
+      allow read: if isSuperAdmin()
+                  || isMadrasaAdminOrPrincipal(resource.data.madrasahId);
+      allow create: if isMadrasaUser(request.resource.data.madrasahId) || isSuperAdmin();
+      allow update: if (isMadrasaAdminOrPrincipal(effectiveMadrasahId()))
+                   && tenantImmutable();
+      allow delete: if isSuperAdmin();
+    }
+
+    // sync_conflicts — Offline Sync Conflict Resolution (v1.3 §৯)
+    // কখনো Delete নয় — শুধু status/resolution update করা যাবে (Admin/Principal)
+    match /sync_conflicts/{conflictId} {
+      allow read: if isSuperAdmin()
+                  || isMadrasaAdminOrPrincipal(resource.data.madrasahId)
+                  || isAuditor(resource.data.madrasahId);
+      allow create: if isMadrasaUser(request.resource.data.madrasahId) || isSuperAdmin();
+      allow update: if (isMadrasaAdminOrPrincipal(resource.data.madrasahId))
+                   && tenantImmutable();
+      allow delete: if false; // HARD CONSTRAINT — Conflict রেকর্ড কখনো মুছা যাবে না
+    }
+
+
+    // M09 — certificate_templates (TC/সনদ Template Designer)
+    match /certificate_templates/{templateId} {
+      allow read: if isMadrasaUser(resource.data.madrasahId) || isSuperAdmin();
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(resource.data.madrasahId))
+                   && tenantImmutable();
+      allow delete: if false; // Hard Delete নিষিদ্ধ — status='deleted' ব্যবহার করুন
+    }
+
+    // M09 — issued_certificates (Issued TC/সনদ/Admit Card রেকর্ড)
+    match /issued_certificates/{certId} {
+      allow read: if isMadrasaUser(resource.data.madrasahId) || isSuperAdmin();
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow update: if (isMadrasaAdminOrPrincipal(resource.data.madrasahId))
+                   && tenantImmutable();
+      allow delete: if false; // Hard Delete নিষিদ্ধ
+    }
+
+    // certificate_counters — TC/সনদ serial number transaction-safe counter (race-condition ফিক্স)
+    match /certificate_counters/{counterId} {
+      allow read: if isMadrasaUser(resource.data.madrasahId) || isSuperAdmin();
+      allow create, update: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId)
+                    && isMadrasaWriteAllowed(request.resource.data.madrasahId);
+      allow delete: if false;
+    }
+
+    // M10 — promotion_records (Academic Year Transition / Bulk Promotion ইতিহাস)
+    match /promotion_records/{recordId} {
+      allow read: if isMadrasaUser(resource.data.madrasahId) || isSuperAdmin();
+      allow create: if isMadrasaAdminOrPrincipal(request.resource.data.madrasahId);
+      allow update: if false; // Promotion সম্পন্ন হলে Immutable — Audit ইতিহাস
+      allow delete: if false;
+    }
+
+    // T49 — subscription_locks (server-side subscription enforcement — v1.0 M22)
+    match /subscription_locks/{lockId} {
+      allow read: if isAuthenticated()
+                  && request.auth.token.madrasahId == lockId;
+      allow write: if isSuperAdmin() || isPlatformAdmin(); // only platform can set locks
+    }
+
+  }
+}

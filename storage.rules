@@ -1,0 +1,115 @@
+rules_version = '2';
+
+// ─────────────────────────────────────────────────────────────────────────
+// আল-ইহসান মাদারিস — Firebase Storage Security Rules
+//
+// FIX (root cause of "FirebaseError: Missing or insufficient permissions"):
+// firebase.json এ কোনো Storage rules ফাইল রেজিস্টার করা ছিল না, এবং কোনো
+// storage.rules ফাইলও প্রজেক্টে ছিল না। ফলে Firebase Storage তার একেবারে
+// ডিফল্ট rule ব্যবহার করছিল, যা সব read/write ব্লক করে দেয় (deny-all)।
+// এই ফাইলটি firestore.rules-এর মতোই madrasahId Tenant Isolation নিয়ম
+// অনুসরণ করে এবং firebase.json-এ রেজিস্টার করা হয়েছে।
+// ─────────────────────────────────────────────────────────────────────────
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function hasRole(role) {
+      return isAuthenticated() && request.auth.token.role == role;
+    }
+
+    function isSuperAdmin() {
+      return hasRole('super_admin');
+    }
+
+    function isPlatformAdmin() {
+      return hasRole('platform_admin');
+    }
+
+    // madrasah-scoped user — token-এর madrasahId path-এর madrasahId-র সাথে মিলতে হবে
+    function isMadrasaUser(madrasahId) {
+      return isAuthenticated() && request.auth.token.madrasahId == madrasahId;
+    }
+
+    function isMadrasaAdminOrPrincipal(madrasahId) {
+      return isMadrasaUser(madrasahId) &&
+        (request.auth.token.role == 'madrasa_admin' || request.auth.token.role == 'principal');
+    }
+
+    // ছবি/ফাইলের সাইজ ও টাইপ সীমা (Blueprint v1.1 §4.1)
+    function isValidImage() {
+      return request.resource.size < 2 * 1024 * 1024 // max 2MB
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    function isValidDocument() {
+      return request.resource.size < 10 * 1024 * 1024 // max 10MB
+        && (request.resource.contentType.matches('image/.*')
+            || request.resource.contentType == 'application/pdf');
+    }
+
+    // ── madrasas/{madrasahId}/... — সব Tenant-scoped ফাইল ──────────────────
+
+    // Website CMS images (M23) — Public website-এ দেখাতে হবে বলে Public Read প্রয়োজন
+    match /madrasas/{madrasahId}/cms_pages/{allPaths=**} {
+      allow read: if true; // পাবলিক ওয়েবসাইটে দেখানোর জন্য
+      allow write: if isMadrasaAdminOrPrincipal(madrasahId) && isValidImage();
+    }
+
+    // General Documents (M20 / T45) — SECURITY FIX: sensitive PII (NID, সনদ, EIIN,
+    // Trade License) থাকে — শুধু Madrasa Admin/Principal (এবং Super Admin) access পাবেন,
+    // আগে যেকোনো role (parent/student/donor সহ) read+write+delete করতে পারতো।
+    match /madrasas/{madrasahId}/documents/{allPaths=**} {
+      allow read: if isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin() || isPlatformAdmin();
+      allow write: if isMadrasaAdminOrPrincipal(madrasahId) && isValidDocument();
+      allow delete: if isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin();
+    }
+
+    // ছাত্র/শিক্ষক/স্টাফ প্রোফাইল ছবি
+    // SECURITY FIX: delete আগে isMadrasaUser() ছিল — অর্থাৎ Parent/Student/Donor সহ
+    // যেকোনো role একই মাদ্রাসার ছাত্র/শিক্ষক/স্টাফের ছবি মুছে ফেলতে পারতেন। Blueprint
+    // Permission Matrix (৩.১) অনুযায়ী Delete শুধু SA/MA/Principal-এর অধিকার।
+    // write-ও একই কারণে tighten করা হলো — Edit permission Blueprint-এ শুধু
+    // SA/MA/Principal-এর (Teacher/Accountant/Parent/Student কেউই ছাত্র/শিক্ষক/
+    // স্টাফের official profile ছবি upload করতে পারার কথা না)। বর্তমানে frontend-এ
+    // এই path-এ upload feature-ই তৈরি হয়নি, তাই কোনো বিদ্যমান ফিচার ভাঙবে না।
+    match /madrasas/{madrasahId}/students/{allPaths=**} {
+      allow read: if isMadrasaUser(madrasahId) || isSuperAdmin() || isPlatformAdmin();
+      allow write: if (isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin()) && isValidImage();
+      allow delete: if isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin();
+    }
+
+    match /madrasas/{madrasahId}/teachers/{allPaths=**} {
+      allow read: if isMadrasaUser(madrasahId) || isSuperAdmin() || isPlatformAdmin();
+      allow write: if (isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin()) && isValidImage();
+      allow delete: if isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin();
+    }
+
+    match /madrasas/{madrasahId}/staff/{allPaths=**} {
+      allow read: if isMadrasaUser(madrasahId) || isSuperAdmin() || isPlatformAdmin();
+      allow write: if (isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin()) && isValidImage();
+      allow delete: if isMadrasaAdminOrPrincipal(madrasahId) || isSuperAdmin();
+    }
+
+    // মাদ্রাসার Logo / Signature (M03 Settings)
+    match /madrasas/{madrasahId}/settings/{allPaths=**} {
+      allow read: if true; // Logo প্রায়ই Receipt/PDF/Public page-এ দরকার হয়
+      allow write: if isMadrasaAdminOrPrincipal(madrasahId) && isValidImage();
+    }
+
+    // ── Platform Level (T01/T02/T44) — Super Admin only ────────────────────
+    match /platform/{allPaths=**} {
+      allow read: if isAuthenticated();
+      allow write: if isSuperAdmin() || isPlatformAdmin();
+    }
+
+    // ── সব কিছুর ডিফল্ট — কিছুই না, explicit rule ছাড়া সব deny ────────────
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
