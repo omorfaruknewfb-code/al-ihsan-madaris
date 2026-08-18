@@ -2,10 +2,6 @@
   "projects": {
     "default": "al-ihsan-madaris",
     "staging": "al-ihsan-madaris",
-    "production": "al-ihsan-madaris-prod",
-    "prod": "al-ihsan-innovations",
-    "? What alias do you want to use for this project? (e.g. staging) madaris": "al-ihsan-madaris"
-  },
-  "targets": {},
-  "etags": {}
+    "production": "al-ihsan-madaris-prod"
+  }
 }
